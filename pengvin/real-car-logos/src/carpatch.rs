@@ -1,8 +1,8 @@
-//! `.carpatch` files (version 2), as `carswap.dll` reads them.
+//! `.carpatch` files (version 3), made by `crates/patch-builder` from those (version 2) of `carswap.dll`.
 //!
 //! Little endian: "CARPATCH", u32 version, u32 flags, u32 parts, u32 0, u64 archive size; per part:
-//! u64 offset, u64 old length, u64 new length, u32 starts, u32 0, the starts (u64 each), the original
-//! bytes, the new bytes.
+//! u64 offset, u64 old length, u64 new length, u32 starts, u32 0, the starts (u64 each), the SHA-256
+//! of the original bytes, the new bytes.
 //!
 //! A part may be longer than what it replaces (its archive's table, patched too, gives the new sizes).
 //! In the file, its end lies over other entries' data, so it is only given to reads that start exactly
@@ -10,6 +10,7 @@
 //! where a piece of another part starts.
 
 use memmap2::{Advice, Mmap};
+use sha2::{Digest, Sha256};
 use std::fs::File;
 use std::ops::Range;
 use std::os::unix::fs::FileExt;
@@ -24,8 +25,10 @@ struct Part {
     offset: u64,
     /// Where its pieces start, in order. None: replaced in place, for any read.
     starts: Vec<u64>,
-    /// Where in the file the original bytes and the new ones are.
-    old: Range<usize>,
+    old_len: u64,
+    /// Of the original bytes.
+    old_sha: [u8; 32],
+    /// Where in the file the new bytes are.
     new: Range<usize>,
 }
 
@@ -36,7 +39,7 @@ impl Part {
 
     /// Where what it replaces ends.
     fn old_end(&self) -> u64 {
-        self.offset + self.old.len() as u64
+        self.offset + self.old_len
     }
 
     /// Whether a read that starts at `at` gets this part. `a_start`: some part of the archive has a piece
@@ -45,7 +48,7 @@ impl Part {
         // An added entry has 16 old bytes; the others also answer a read that goes on inside them, unless
         // it is for a piece of a neighbour that grew over them.
         self.starts.is_empty()
-            || (!a_start && self.old.len() > 16 && at > self.offset && at < self.old_end())
+            || (!a_start && self.old_len > 16 && at > self.offset && at < self.old_end())
             || (a_start && self.starts.binary_search(&at).is_ok())
     }
 }
@@ -122,14 +125,16 @@ impl Patch {
     pub fn fits(&self, archive: &File) -> std::io::Result<bool> {
         let mut now = vec![0; 1 << 20];
         for p in &self.parts {
+            let mut sha = Sha256::new();
             let mut at = p.offset;
-            for old in self.file[p.old.clone()].chunks(now.len()) {
-                let now = &mut now[..old.len()];
-                archive.read_exact_at(now, at)?;
-                if now != old {
-                    return Ok(false);
-                }
-                at += old.len() as u64;
+            while at < p.old_end() {
+                let len = (p.old_end() - at).min(now.len() as u64) as usize;
+                archive.read_exact_at(&mut now[..len], at)?;
+                sha.update(&now[..len]);
+                at += len as u64;
+            }
+            if sha.finalize()[..] != p.old_sha {
+                return Ok(false);
             }
         }
         Ok(true)
@@ -171,7 +176,7 @@ fn parse(d: &[u8]) -> Option<(u64, u32, Vec<Part>)> {
     let u32_at = |at: usize| Some(u32::from_le_bytes(d.get(at..at + 4)?.try_into().ok()?));
     let u64_at = |at: usize| Some(u64::from_le_bytes(d.get(at..at + 8)?.try_into().ok()?));
     let (version, flags, count, archive) = (u32_at(8)?, u32_at(12)?, u32_at(16)?, u64_at(24)?);
-    if d[..8] != *b"CARPATCH" || version != 2 || flags & !NEEDS_UNSIGNED != 0 || count == 0 {
+    if d[..8] != *b"CARPATCH" || version != 3 || flags & !NEEDS_UNSIGNED != 0 || count == 0 {
         return None;
     }
     let mut parts = Vec::new();
@@ -189,14 +194,15 @@ fn parse(d: &[u8]) -> Option<(u64, u32, Vec<Part>)> {
             return None;
         }
         let old = at + 8 * starts as usize;
-        let new = old.checked_add(usize::try_from(old_len).ok()?)?;
+        let new = old + 32;
         let end = new.checked_add(usize::try_from(new_len).ok()?)?;
         if end > d.len() {
             return None;
         }
+        let old_sha = d[old..new].try_into().ok()?;
         let mut starts: Vec<u64> = d[at..old].as_chunks().0.iter().map(|s| u64::from_le_bytes(*s)).collect();
         starts.sort_unstable();
-        parts.push(Part { offset, starts, old: old..new, new: new..end });
+        parts.push(Part { offset, starts, old_len, old_sha, new: new..end });
         at = end;
     }
     (at == d.len()).then_some((archive, flags, parts))
@@ -209,6 +215,7 @@ pub mod tests {
     /// offset, original bytes, new bytes, starts
     pub type Raw<'a> = (u64, &'a [u8], &'a [u8], &'a [u64]);
 
+    /// As the installer builds it, then made compact.
     pub fn file(flags: u32, archive: u64, parts: &[Raw]) -> Vec<u8> {
         let mut f = b"CARPATCH".to_vec();
         for v in [2, flags, parts.len() as u32, 0] {
@@ -223,7 +230,7 @@ pub mod tests {
             f.extend(*old);
             f.extend(*new);
         }
-        f
+        patch_builder::compact(&f).unwrap()
     }
 
     pub fn patch(flags: u32, archive: u64, parts: &[Raw]) -> Patch {
@@ -275,6 +282,59 @@ pub mod tests {
         assert!(parse(&file(0, 12, &[(10, b"abc", b"ABC", &[])])).is_none(), "past the archive's end");
         assert!(parse(&file(0, 100, &[(10, b"abc", b"ABCD", &[])])).is_none(), "grew without starts");
         assert!(parse(&file(0, 100, &[])).is_none(), "no parts");
+    }
+
+    #[test]
+    fn a_file_holds_the_sha_of_the_original_bytes_not_these_bytes() {
+        let f = file(1, 100, &[(10, b"abc", b"ABCD", &[13, 10])]);
+        assert_eq!(f.len(), 32 + 32 + 2 * 8 + 32 + 4);
+        let (archive, flags, parts) = parse(&f).unwrap();
+        let p = &parts[0];
+        assert_eq!((archive, flags, parts.len(), p.offset, p.old_len), (100, 1, 1, 10, 3));
+        assert_eq!((&p.starts[..], &f[p.new.clone()]), (&[10, 13][..], &b"ABCD"[..]));
+        assert_eq!(p.old_sha[..], Sha256::digest(b"abc")[..]);
+    }
+
+    #[test]
+    fn a_damaged_file_is_not_made_compact() {
+        let mut v2 = b"CARPATCH".to_vec();
+        [2u32, 0, 1, 0].iter().for_each(|v| v2.extend(v.to_le_bytes()));
+        [100u64, 10, 3, 4, 1, 10].iter().for_each(|v| v2.extend(v.to_le_bytes()));
+        v2.extend(b"abcABCD");
+        assert_eq!(patch_builder::compact(&v2).unwrap(), file(0, 100, &[(10, b"abc", b"ABCD", &[10])]));
+        // Cut to 32 bytes, it is whole but has no parts, which `parse` refuses.
+        for n in (0..v2.len()).filter(|n| *n != 32) {
+            assert!(patch_builder::compact(&v2[..n]).is_err(), "cut to {n} bytes");
+        }
+        for at in [0, 8, 40, 48, 56] {
+            let mut bad = v2.clone();
+            bad[at..at + 8].copy_from_slice(&u64::MAX.to_le_bytes());
+            assert!(patch_builder::compact(&bad).is_err(), "a huge number at {at}");
+        }
+    }
+
+    #[test]
+    fn a_patch_fits_only_the_original_bytes() {
+        let path = std::env::temp_dir().join(format!("real-car-logos-{}-fits", std::process::id()));
+        let original: Vec<u8> = (0..(2 << 20) + 100).map(|i| (i % 251) as u8).collect();
+        let size = original.len() as u64;
+        // Longer than what is read at once.
+        let long = &original[50..(2 << 20) + 60];
+        let p = patch(0, size, &[(10, &original[10..13], b"ABC", &[]), (50, long, long, &[])]);
+        let fits = |change: Option<usize>| {
+            let mut now = original.clone();
+            change.into_iter().for_each(|at| now[at] ^= 1);
+            std::fs::write(&path, now).unwrap();
+            p.fits(&File::open(&path).unwrap()).unwrap()
+        };
+        assert!(fits(None));
+        for at in [10, 12, 50, 50 + (1 << 20), (2 << 20) + 59] {
+            assert!(!fits(Some(at)), "byte {at} changed");
+        }
+        for at in [9, 13, 49, (2 << 20) + 60] {
+            assert!(fits(Some(at)), "byte {at} is not replaced");
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

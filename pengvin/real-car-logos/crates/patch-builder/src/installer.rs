@@ -19,13 +19,23 @@ mod windows {
             patches(&self.0)
         }
 
-        /// Checks the game's version, then writes every patch into the folder `to`. All of them or an error:
-        /// what the Windows installer may leave out would go unnoticed here.
-        pub fn build(&self, game: &Path, to: &Path) -> Result<()> {
+        /// Checks the game's version, then writes every patch into the folder `to`, made compact. The SHA-256
+        /// and the size of each, in the order of `patches`. All of them or an error: what the Windows
+        /// installer may leave out would go unnoticed here.
+        pub fn build(&self, game: &Path, to: &Path) -> Result<Vec<(String, u64)>> {
             let odd = check_game(game, &self.0)?;
             ensure!(odd.is_empty(), "not the supported game version (Xbox 1.0.2.1): {}", odd.join(", "));
-            build_all(game, &self.0, to, false, &|why| bail!("{why}"))?;
-            Ok(())
+            let exe = Exe::load(&game.join("game_scarlett_master.exe"))?;
+            patches(&self.0)?.iter().map(|p| {
+                let out = text(p, "out")?;
+                ensure!(Path::new(out).components().count() == 1 && out.ends_with(".carpatch"), "the .pak file: bad name");
+                // Read again before giving up, as in `build_all`: an unstable computer fails at random.
+                let once = || build_one(&exe, game, &self.0, p, false, &mut Vec::new());
+                let built = once().or_else(|_| once()).or_else(|_| once()).with_context(|| out.to_string())?;
+                let file = crate::compact::compact(&built.with_context(|| format!("{out}: nothing to change"))?)?;
+                std::fs::write(to.join(out), &file).with_context(|| format!("{out}: cannot write"))?;
+                Ok((sha(&file), file.len() as u64))
+            }).collect()
         }
     }
 

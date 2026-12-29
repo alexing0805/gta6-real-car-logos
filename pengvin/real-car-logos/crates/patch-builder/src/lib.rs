@@ -1,11 +1,13 @@
 //! Builds the patches from the player's game, with a list of what they were built from. Used by the
 //! mod's build script, and by its tests on the real game.
 
+mod compact;
 mod installer;
 #[path = "../../../src/list.rs"]
 pub mod list;
 
 use anyhow::{ensure, Context, Result};
+pub use compact::compact;
 pub use installer::{changed_archive, entry, sha256, sha256_file, Differences};
 use list::{stamp, text, LIST, READY};
 use serde_json::{json, Map, Value};
@@ -18,6 +20,8 @@ const TEMP: &str = "patches.new";
 const OLD: &str = "patches.old";
 /// Left free on the disk besides the patches.
 const SPARE: u64 = 100 << 20;
+/// Which kind of patches `list.json` tells of: the version of the `.carpatch` files.
+const FORMAT: u32 = 3;
 
 pub struct Builder {
     pub game: PathBuf,
@@ -31,10 +35,11 @@ impl Builder {
     pub fn up_to_date(&self, pack_sha: &str) -> bool {
         let sound = |p: &Value| {
             let file = self.data.join(READY).join(text(p, "out")?);
-            Ok::<_, anyhow::Error>(sha256_file(&file)? == text(p, "sha")?)
+            Ok::<_, anyhow::Error>(p["bytes"] == fs::metadata(&file)?.len() && sha256_file(&file)? == text(p, "sha")?)
         };
         list::read(&self.data).is_some_and(|list| {
-            list["pack"] == pack_sha
+            list["format"] == FORMAT
+                && list["pack"] == pack_sha
                 && list::fits_game(&list, &self.game)
                 && list["patches"].as_array().is_some_and(|all| all.iter().all(|p| sound(p).unwrap_or(false)))
         })
@@ -49,7 +54,7 @@ impl Builder {
         for p in pack.patches()? {
             let name = text(p, "archive")?;
             archives.insert(name.into(), stamp(&self.game.join(name))?);
-            patches.push(json!({"out": p["out"], "archive": name, "sha": p["sha"]}));
+            patches.push(json!({"out": p["out"], "archive": name}));
             bytes += p["bytes"].as_u64().context("\"bytes\" missing")?;
         }
         if !list::read(&self.data).is_some_and(|list| list::fits_game(&list, &self.game)) {
@@ -57,13 +62,18 @@ impl Builder {
             let _ = fs::remove_dir_all(self.data.join(READY));
         }
         fs::create_dir_all(&self.data).with_context(|| self.data.display().to_string())?;
-        let (free, needed) = (free_space(&self.data)?, bytes + SPARE);
+        // The package tells the sizes before `compact`, which leaves 54% in 2.3.
+        let (free, needed) = (free_space(&self.data)?, bytes / 5 * 3 + SPARE);
         ensure!(free >= needed, "{} MB free in {}, {} MB needed", free >> 20, self.data.display(), needed >> 20);
 
         let temp = self.data.join(TEMP);
         fs::create_dir_all(&temp).with_context(|| temp.display().to_string())?;
-        let built = pack.build(&self.game, &temp).and_then(|()| {
-            let list = json!({"pack": built_from, "archives": archives, "patches": patches});
+        let built = pack.build(&self.game, &temp).and_then(|made| {
+            for (patch, (sha, bytes)) in patches.iter_mut().zip(made) {
+                patch["sha"] = sha.into();
+                patch["bytes"] = bytes.into();
+            }
+            let list = json!({"format": FORMAT, "pack": built_from, "archives": archives, "patches": patches});
             ensure!(list::fits_game(&list, &self.game), "the game's files changed meanwhile");
             fs::write(temp.join(LIST), serde_json::to_vec_pretty(&list)?)?;
             self.replace()
@@ -155,9 +165,13 @@ mod tests {
         let b = builder("fits");
         let (archive, patch) = (b.game.join("a.rpf"), b.data.join(READY).join("former"));
         fs::write(&archive, "a").unwrap();
-        let list = json!({"pack": "same", "archives": {"a.rpf": stamp(&archive).unwrap()},
-            "patches": [{"out": "former", "archive": "a.rpf", "sha": sha256(b"")}]});
-        fs::write(b.data.join(READY).join(LIST), list.to_string()).unwrap();
+        let mut list = json!({"pack": "same", "archives": {"a.rpf": stamp(&archive).unwrap()},
+            "patches": [{"out": "former", "archive": "a.rpf", "sha": sha256(b""), "bytes": 0}]});
+        let write = |list: &Value| fs::write(b.data.join(READY).join(LIST), list.to_string()).unwrap();
+        write(&list);
+        assert!(!b.up_to_date("same"), "made before the list told the format");
+        list["format"] = FORMAT.into();
+        write(&list);
         assert!(b.up_to_date("same"));
         assert!(!b.up_to_date("other"));
         fs::write(&patch, "damaged").unwrap();

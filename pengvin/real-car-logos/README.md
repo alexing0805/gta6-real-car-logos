@@ -5,12 +5,12 @@ Real brand badges on the cars and motorbikes, and real vehicle names, for the Xb
 ## Use
 
 1. Choose the game's folder in PengVIn, if that is not done yet.
-2. Install the mod from PengVIn's Mod Browser. The install makes the logos from your own copy of the game: it takes a few minutes, needs 4 GB free on the disk of the mods folder, and downloads 436 MB (`logos.pak`, from the [release zip](https://github.com/robin00795/gta6-real-car-logos/releases/tag/v2.3)). It needs `curl` and `unzip`.
+2. Install the mod from PengVIn's Mod Browser. The install makes the logos from your own copy of the game: it takes a few minutes, needs 2.3 GB free on the disk of the mods folder, and downloads 436 MB (`logos.pak`, from the [release zip](https://github.com/robin00795/gta6-real-car-logos/releases/tag/v2.3)). It needs `curl` and `unzip`.
 3. Switch the mod on in the **Mods** tab and start the game.
 
-An update of the mod makes the logos again only if they changed. During that time, 4 GB more are needed. After an update of the game, reinstall the mod.
+An update of the mod makes the logos again only if they changed. During that time, 2.3 GB more are needed. After an update of the game, reinstall the mod.
 
-To remove the mod, remove it in PengVIn, then delete `.pengvin/data/real-car-logos/` in the mods folder: the built logos (4 GB) are there.
+To remove the mod, remove it in PengVIn, then delete `.pengvin/data/real-car-logos/` in the mods folder: the built logos (2 GB) are there.
 
 ## If nothing shows
 
@@ -34,7 +34,7 @@ If the mod is installed, look at `.pengvin/logs/real-car-logos.log` in the mods 
 
 `cargo build --release --locked` in this folder, inside a checkout of the whole repository: the mod uses `src/installer` and `src/vicerpf-core`.
 
-This also makes the logos, and writes them (4 GB) outside this folder: in `.pengvin/data/real-car-logos/patches` in PengVIn's mods folder. It does nothing when those there are still good. These variables change what it uses:
+This also makes the logos, and writes them (2 GB) outside this folder: in `.pengvin/data/real-car-logos/patches` in PengVIn's mods folder. It does nothing when those there are still good. These variables change what it uses:
 
 | Variable | Default |
 |---|---|

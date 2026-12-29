@@ -16,6 +16,7 @@ anyhow = "1"
 flate2 = "1"
 memmap2 = "0.9.12"
 serde_json = "1"
+sha2 = "0.10.9"
 
 [build-dependencies]
 patch-builder = { path = "crates/patch-builder" }
@@ -30,7 +31,7 @@ vicerpf-core = { path = "../../src/vicerpf-core" }
 opt-level = 3
 strip = true
 
-# The build script makes 4 GB of patches: too slow without this.
+# The build script builds 4 GB of patches, then makes them compact: too slow without this.
 [profile.release.build-override]
 opt-level = 3
 

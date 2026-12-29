@@ -2,7 +2,7 @@
 //!
 //!   REAL_CAR_LOGOS_GAME  the game's folder
 //!   REAL_CAR_LOGOS_PAK   logos.pak
-//!   REAL_CAR_LOGOS_DATA  a folder with 4 GB free, for the patches
+//!   REAL_CAR_LOGOS_DATA  a folder with 2.3 GB free, for the patches
 //!
 //! `cargo test --release -- --ignored build` builds the patches, then
 //! `cargo test --release -- --ignored every` reads them back.
