@@ -22,8 +22,9 @@ const MAX_STARTS: u32 = 4096;
 #[derive(Debug)]
 struct Part {
     offset: u64,
-    /// Where in the file the starts, the original bytes and the new ones are. No starts: replaced in place, for any read.
-    starts: Range<usize>,
+    /// Where its pieces start, in order. None: replaced in place, for any read.
+    starts: Vec<u64>,
+    /// Where in the file the original bytes and the new ones are.
     old: Range<usize>,
     new: Range<usize>,
 }
@@ -40,12 +41,12 @@ impl Part {
 
     /// Whether a read that starts at `at` gets this part. `a_start`: some part of the archive has a piece
     /// that starts there.
-    fn answers(&self, file: &[u8], at: u64, a_start: bool) -> bool {
+    fn answers(&self, at: u64, a_start: bool) -> bool {
         // An added entry has 16 old bytes; the others also answer a read that goes on inside them, unless
         // it is for a piece of a neighbour that grew over them.
         self.starts.is_empty()
             || (!a_start && self.old.len() > 16 && at > self.offset && at < self.old_end())
-            || (a_start && file[self.starts.clone()].as_chunks().0.contains(&at.to_le_bytes()))
+            || (a_start && self.starts.binary_search(&at).is_ok())
     }
 }
 
@@ -63,7 +64,11 @@ pub struct Patch {
     /// Set at its first use, which is written in the log.
     pub used: AtomicBool,
     file: Mmap,
+    /// By offset, unless `ends` is None.
     parts: Vec<Part>,
+    /// For each part, the furthest end among it and those before it. None: some parts lie over others in an
+    /// order that sorting would change, so that every read looks at all of them.
+    ends: Option<Vec<u64>>,
 }
 
 impl Patch {
@@ -81,7 +86,19 @@ impl Patch {
     }
 
     fn parse(name: String, file: Mmap) -> Result<Patch, String> {
-        let (archive_size, flags, parts) = parse(&file).ok_or_else(|| format!("{name}: not a valid .carpatch file"))?;
+        let (archive_size, flags, mut parts) = parse(&file).ok_or_else(|| format!("{name}: not a valid .carpatch file"))?;
+        let sortable = parts.iter().enumerate().all(|(i, a)| {
+            parts[i + 1..].iter().all(|b| a.offset <= b.offset || b.end() <= a.offset)
+        });
+        let ends = sortable.then(|| {
+            parts.sort_by_key(|p| p.offset);
+            let mut furthest = 0;
+            let ends = parts.iter().map(|p| {
+                furthest = p.end().max(furthest);
+                furthest
+            });
+            ends.collect()
+        });
         Ok(Patch {
             name,
             archive_size,
@@ -89,6 +106,7 @@ impl Patch {
             used: AtomicBool::new(false),
             file,
             parts,
+            ends,
         })
     }
 
@@ -119,7 +137,15 @@ impl Patch {
 
     /// Where the pieces of its parts start.
     pub fn starts(&self) -> impl Iterator<Item = u64> + '_ {
-        self.parts.iter().flat_map(|p| self.file[p.starts.clone()].as_chunks().0).map(|s| u64::from_le_bytes(*s))
+        self.parts.iter().flat_map(|p| p.starts.iter().copied())
+    }
+
+    /// The parts among which are all those that meet the bytes from `at` to `end`.
+    fn near(&self, at: u64, end: u64) -> &[Part] {
+        let Some(ends) = &self.ends else { return &self.parts };
+        let first = ends.partition_point(|e| *e <= at);
+        let last = self.parts.partition_point(|p| p.offset < end);
+        self.parts.get(first..last).unwrap_or_default()
     }
 
     /// What this patch gives to a read of `len` bytes at `at`, in the order it is to be written.
@@ -127,9 +153,9 @@ impl Patch {
     pub fn pieces(&self, at: u64, len: usize, a_start: bool) -> impl Iterator<Item = Piece<'_>> {
         let file: &[u8] = &self.file;
         let end = at.saturating_add(len as u64);
-        self.parts.iter().filter_map(move |p| {
+        self.near(at, end).iter().filter_map(move |p| {
             let (from, to) = (at.max(p.offset), end.min(p.end()));
-            if from >= to || !p.answers(file, at, a_start) {
+            if from >= to || !p.answers(at, a_start) {
                 return None;
             }
             let new = &file[p.new.clone()];
@@ -168,7 +194,9 @@ fn parse(d: &[u8]) -> Option<(u64, u32, Vec<Part>)> {
         if end > d.len() {
             return None;
         }
-        parts.push(Part { offset, starts: at..old, old: old..new, new: new..end });
+        let mut starts: Vec<u64> = d[at..old].as_chunks().0.iter().map(|s| u64::from_le_bytes(*s)).collect();
+        starts.sort_unstable();
+        parts.push(Part { offset, starts, old: old..new, new: new..end });
         at = end;
     }
     (at == d.len()).then_some((archive, flags, parts))
@@ -274,6 +302,50 @@ pub mod tests {
         let p = patch(0, 200, &[(100, &old[..16], &new, &[100])]);
         assert_eq!(pieces(&p, 101, 4).count(), 0);
         assert_eq!(given(&p, 100, 4), b"abcd");
+    }
+
+    #[test]
+    fn a_read_gets_the_same_as_from_a_look_at_every_part() {
+        let mut seed = 1u64;
+        let mut random = |below: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % below
+        };
+        let (mut sorted, mut unsorted) = (0, 0);
+        for round in 0..400 {
+            // Some rounds with short parts, which seldom meet, and some with long ones.
+            let longest = [4, 12, 40][round % 3];
+            let parts: Vec<_> = (0..6u8)
+                .map(|i| {
+                    let (offset, old, new) = (random(100), 1 + random(longest), 1 + random(longest));
+                    let in_place = random(2) == 0;
+                    let old = if in_place { new } else { old };
+                    let starts = if in_place { vec![] } else { vec![offset + random(new), offset] };
+                    (offset, vec![b'.'; old as usize], vec![b'A' + i; new as usize], starts)
+                })
+                .collect();
+            let raw: Vec<Raw> = parts.iter().map(|(at, old, new, starts)| (*at, &old[..], &new[..], &starts[..])).collect();
+            let p = patch(0, 200, &raw);
+            *if p.ends.is_some() { &mut sorted } else { &mut unsorted } += 1;
+            for at in 0..150 {
+                for len in [0, 1, 7, 50] {
+                    let mut expected = vec![b'.'; len];
+                    let a_start = parts.iter().any(|p| p.3.contains(&at));
+                    for (offset, old, new, starts) in &parts {
+                        let inside = old.len() > 16 && at > *offset && at < offset + old.len() as u64;
+                        if starts.is_empty() || starts.contains(&at) || (inside && !a_start) {
+                            for (i, byte) in expected.iter_mut().enumerate() {
+                                if let Some(n) = (at + i as u64).checked_sub(*offset).and_then(|k| new.get(k as usize)) {
+                                    *byte = *n;
+                                }
+                            }
+                        }
+                    }
+                    assert_eq!(given(&p, at, len), expected, "round {round}: {len} bytes at {at}");
+                }
+            }
+        }
+        assert!(sorted > 50 && unsorted > 50, "{sorted} sorted, {unsorted} not");
     }
 
     #[test]
