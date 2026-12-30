@@ -1,5 +1,9 @@
 # Real Car Logos for GTA VI
 
+> **PengVIn 2.3 · FORD 和 RAM 立体车标**
+> 本分支保存了福特猛禽前后车标和 RAM 3500 前车标的生成源码。[中文重建说明](pengvin/badges/README.md)
+> 下方的上游下载链接提供原版基础包。要得到本分支的车标，请按中文说明生成自定义包。
+
 ## ➡️ [Download the mod](https://github.com/robin00795/gta6-real-car-logos/releases/latest)
 
 Take `Vrais-Logos-Voitures-2.3.zip`. The green "Code" button only gives the source code, which does not install.
